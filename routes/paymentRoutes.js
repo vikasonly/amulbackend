@@ -1,0 +1,10 @@
+const express = require('express');
+const c = require('../controllers/paymentController');
+const auth = require('../middleware/authMiddleware');
+const r = express.Router();
+r.post('/create-order', auth, c.createOrder);
+r.post('/verify', auth, c.verify);
+r.get('/status/:orderId', auth, c.status);
+r.post('/cancel/:orderId', auth, c.cancel);
+r.get('/history', auth, c.history);
+module.exports = r;

@@ -1,0 +1,11 @@
+const express = require('express');
+const c = require('../controllers/authController');
+const auth = require('../middleware/authMiddleware');
+const r = express.Router();
+r.post('/register', c.register);
+r.post('/login', c.login);
+r.post('/refresh', c.refresh);
+r.post('/logout', c.logout);
+r.get('/me', auth, c.me);
+r.get('/referral-stats', auth, c.referralStats);
+module.exports = r;

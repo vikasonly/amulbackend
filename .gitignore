@@ -1,0 +1,13 @@
+# Dependencies
+node_modules/
+
+# Env (never commit secrets)
+.env
+
+# Logs
+*.log
+npm-debug.log*
+
+# OS / editor
+.DS_Store
+.vscode/
