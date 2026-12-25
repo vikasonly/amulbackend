@@ -48,13 +48,11 @@ exports.register = async (req,res,next) => {
 
 exports.login = async (req,res,next) => {
   try {
-    const fullName = req.body.fullName || req.body.name;
     const mobileNumber = req.body.mobileNumber || req.body.mobile || req.body.phone;
     const { password } = req.body;
-    if (!fullName || !mobileNumber || !password) return res.status(400).json({error:'Name, mobile and password required'});
-    const name = fullName.trim();
+    if (!mobileNumber || !password) return res.status(400).json({error:'Mobile and password required'});
     const mobile = normalizeMobile(mobileNumber);
-    const user = await User.findOne({fullName:name, mobileNumber:mobile});
+    const user = await User.findOne({mobileNumber:mobile});
     if (!user || user.accountStatus !== 'active') return res.status(401).json({error:'Invalid credentials'});
     const ok = await user.comparePassword(password);
     if (!ok) return res.status(401).json({error:'Invalid credentials'});
