@@ -27,13 +27,52 @@ function getPayuConfig() {
 }
 
 function generatePayuHash(key, txnid, amount, productinfo, firstname, email, salt) {
-  const fields = [key, txnid, amount, productinfo, firstname, email, '', '', '', '', '', '', '', '', '', '', '', salt];
+  const fields = [
+    key,
+    txnid,
+    amount,
+    productinfo,
+    firstname,
+    email,
+    '',
+    '',
+    '',
+    '',
+    '',
+    '',
+    '',
+    '',
+    '',
+    '',
+    key,
+    salt
+  ];
   const hashString = fields.join('|');
   return crypto.createHash('sha512').update(hashString).digest('hex');
 }
 
 function verifyPayuHash(key, txnid, amount, productinfo, firstname, email, status, salt, receivedHash, udf1, udf2, udf3, udf4, udf5) {
-  const reverseFields = [salt, status, '', '', '', '', '', '', udf5 || '', udf4 || '', udf3 || '', udf2 || '', udf1 || '', email, firstname, productinfo, amount, txnid, key];
+  const reverseFields = [
+    salt,
+    status,
+    '',
+    '',
+    '',
+    '',
+    '',
+    '',
+    udf5 || '',
+    udf4 || '',
+    udf3 || '',
+    udf2 || '',
+    udf1 || '',
+    email,
+    firstname,
+    productinfo,
+    amount,
+    txnid,
+    key
+  ];
   const reverseHashString = reverseFields.join('|');
   const expectedHash = crypto.createHash('sha512').update(reverseHashString).digest('hex');
   return expectedHash === receivedHash;
