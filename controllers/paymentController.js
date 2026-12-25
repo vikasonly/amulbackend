@@ -44,7 +44,6 @@ function generatePayuHash(key, txnid, amount, productinfo, firstname, email, sal
     '',
     '',
     '',
-    key,
     salt
   ];
   const hashString = fields.join('|');
@@ -263,7 +262,7 @@ exports.createOrder = async (req, res) => {
     const email = `${user.mobileNumber}@amul.com`;
     const phone = user.mobileNumber;
     const productinfo = productName;
-    const amountStr = amount.toString();
+    const amountStr = amount.toFixed(2);
 
     const hash = generatePayuHash(key, txnid, amountStr, productinfo, firstname, email, salt);
 
