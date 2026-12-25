@@ -1,6 +1,5 @@
 const crypto = require('crypto');
 const mongoose = require('mongoose');
-const Razorpay = require('razorpay');
 const Commission = require('../models/Commission');
 const Order = require('../models/Order');
 const PaymentTransaction = require('../models/PaymentTransaction');
@@ -9,22 +8,35 @@ const RechargeRequest = require('../models/RechargeRequest');
 const User = require('../models/User');
 const { v4: uuidv4 } = require('uuid');
 
-function getRazorpay() {
-  const { RAZORPAY_KEY_ID: key_id, RAZORPAY_KEY_SECRET: key_secret } = process.env;
-  if (!key_id || !key_secret) {
+function getPayuConfig() {
+  const key = process.env.PAYU_MERCHANT_KEY;
+  const salt = process.env.PAYU_MERCHANT_SALT;
+  if (!key || !salt) {
     const error = new Error('Payment gateway is not configured');
     error.statusCode = 503;
     throw error;
   }
-  return new Razorpay({ key_id, key_secret });
+  const mode = process.env.PAYU_MODE || 'test';
+  const payuUrl = mode === 'production'
+    ? 'https://secure.payu.in/_payment'
+    : 'https://test.payu.in/_payment';
+  const verifyUrl = mode === 'production'
+    ? 'https://info.payu.in/merchant/postservice.php?form=2'
+    : 'https://test.payu.in/merchant/postservice.php?form=2';
+  return { key, salt, payuUrl, verifyUrl, mode };
 }
 
-function isValidSignature(expected, actual) {
-  if (typeof actual !== 'string' || !/^[a-f\d]{64}$/i.test(actual)) return false;
-  const expectedBuffer = Buffer.from(expected, 'hex');
-  const actualBuffer = Buffer.from(actual, 'hex');
-  return expectedBuffer.length === actualBuffer.length
-    && crypto.timingSafeEqual(expectedBuffer, actualBuffer);
+function generatePayuHash(key, txnid, amount, productinfo, firstname, email, salt) {
+  const fields = [key, txnid, amount, productinfo, firstname, email, '', '', '', '', '', '', '', '', '', '', '', salt];
+  const hashString = fields.join('|');
+  return crypto.createHash('sha512').update(hashString).digest('hex');
+}
+
+function verifyPayuHash(key, txnid, amount, productinfo, firstname, email, status, salt, receivedHash, udf1, udf2, udf3, udf4, udf5) {
+  const reverseFields = [salt, status, '', '', '', '', '', '', udf5 || '', udf4 || '', udf3 || '', udf2 || '', udf1 || '', email, firstname, productinfo, amount, txnid, key];
+  const reverseHashString = reverseFields.join('|');
+  const expectedHash = crypto.createHash('sha512').update(reverseHashString).digest('hex');
+  return expectedHash === receivedHash;
 }
 
 function getRechargeLimits() {
@@ -75,15 +87,8 @@ async function setTransactionStatus(transaction, status, failureReason) {
   return updated;
 }
 
-async function finalizePayment(transaction, payment) {
-  if (!payment || payment.status !== 'captured'
-    || payment.order_id !== transaction.razorpayOrderId
-    || payment.amount !== transaction.amountPaise
-    || payment.currency !== transaction.currency) {
-    const error = new Error('Captured payment details do not match this order');
-    error.statusCode = 400;
-    throw error;
-  }
+async function finalizePayment(transaction, payuResponse) {
+  const paymentMethod = payuResponse.mode || payuResponse.PG_TYPE || 'online';
 
   const session = await mongoose.startSession();
   try {
@@ -93,8 +98,8 @@ async function finalizePayment(transaction, payment) {
       if (current.status === 'paid') return;
 
       current.status = 'paid';
-      current.razorpayPaymentId = payment.id;
-      current.paymentMethod = payment.method;
+      current.razorpayPaymentId = payuResponse.mihpayid || payuResponse.payuMoneyId || '';
+      current.paymentMethod = paymentMethod;
       current.failureReason = undefined;
       current.paidAt = new Date();
 
@@ -103,8 +108,8 @@ async function finalizePayment(transaction, payment) {
         if (!recharge) throw new Error('Recharge request not found');
         if (recharge.status !== 'paid') {
           recharge.status = 'paid';
-          recharge.razorpayPaymentId = payment.id;
-          recharge.paymentMethod = payment.method;
+          recharge.razorpayPaymentId = payuResponse.mihpayid || '';
+          recharge.paymentMethod = paymentMethod;
           await recharge.save({ session });
           await User.findByIdAndUpdate(
             current.userId,
@@ -117,7 +122,7 @@ async function finalizePayment(transaction, payment) {
         if (!order) throw new Error('Product order not found');
         order.status = 'Confirmed';
         order.paymentStatus = 'Paid';
-        order.paymentRef = payment.id;
+        order.paymentRef = payuResponse.mihpayid || '';
         await order.save({ session });
 
         let referredUser = await User.findById(current.userId).session(session);
@@ -149,10 +154,23 @@ async function finalizePayment(transaction, payment) {
   return PaymentTransaction.findById(transaction._id);
 }
 
-async function findCapturedPayment(client, orderId, payment) {
-  if (payment && payment.status === 'captured') return payment;
-  const result = await client.orders.fetchPayments(orderId);
-  return result.items.find(item => item.status === 'captured') || null;
+async function verifyPayuPayment(txnid) {
+  try {
+    const { key, salt, verifyUrl } = getPayuConfig();
+    const hash = crypto.createHash('sha512').update(`${key}|verify_payment|${txnid}|${salt}`).digest('hex');
+    const params = new URLSearchParams({ key, command: 'verify_payment', var1: txnid, hash });
+    const res = await fetch(verifyUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: params.toString()
+    });
+    const data = await res.json();
+    const details = data.transaction_details && data.transaction_details[txnid];
+    return details || null;
+  } catch (e) {
+    console.error('PayU verify failed:', e.message);
+    return null;
+  }
 }
 
 function sendError(res, error) {
@@ -165,7 +183,7 @@ exports.createOrder = async (req, res) => {
   let transaction;
   let reservedProduct;
   try {
-    const client = getRazorpay();
+    const { key, salt, payuUrl } = getPayuConfig();
     const kind = req.body.type || (req.body.productId ? 'product' : 'recharge');
     if (!['product', 'recharge'].includes(kind)) {
       return res.status(400).json({ error: 'Invalid payment type' });
@@ -188,14 +206,6 @@ exports.createOrder = async (req, res) => {
       if (!Number.isSafeInteger(amount) || amount < 1) {
         return res.status(400).json({ error: 'Product price is invalid' });
       }
-      if (product.hasLimitedStock) {
-        reservedProduct = await Product.findOneAndUpdate(
-          { _id: product._id, isActive: true, stock: { $gte: quantity } },
-          { $inc: { stock: -quantity } },
-          { new: true }
-        );
-        if (!reservedProduct) return res.status(409).json({ error: 'Insufficient stock' });
-      }
     } else {
       amount = Number(req.body.amount);
       const { min, max } = getRechargeLimits();
@@ -205,6 +215,19 @@ exports.createOrder = async (req, res) => {
     }
 
     const receipt = uuidv4();
+    const txnid = receipt.replace(/-/g, '').substring(0, 30);
+
+    const user = await User.findById(req.user.id);
+    if (!user) return res.status(401).json({ error: 'User not found' });
+
+    const firstname = user.fullName;
+    const email = `${user.mobileNumber}@amul.com`;
+    const phone = user.mobileNumber;
+    const productinfo = productName;
+    const amountStr = amount.toString();
+
+    const hash = generatePayuHash(key, txnid, amountStr, productinfo, firstname, email, salt);
+
     transaction = await PaymentTransaction.create({
       receipt,
       userId: req.user.id,
@@ -215,14 +238,8 @@ exports.createOrder = async (req, res) => {
       amount,
       amountPaise: amount * 100,
       currency: 'INR',
+      razorpayOrderId: txnid,
       status: 'pending'
-    });
-
-    const gatewayOrder = await client.orders.create({
-      amount: transaction.amountPaise,
-      currency: 'INR',
-      receipt,
-      notes: { transaction_id: String(transaction._id), user_id: String(req.user.id), type: kind }
     });
 
     if (kind === 'product') {
@@ -236,8 +253,8 @@ exports.createOrder = async (req, res) => {
         totalAmount: amount,
         status: 'Pending',
         paymentStatus: 'Pending',
-        paymentRef: gatewayOrder.id,
-        stockReserved: Boolean(reservedProduct)
+        paymentRef: txnid,
+        stockReserved: false
       });
       transaction.orderId = order._id;
     } else {
@@ -245,22 +262,32 @@ exports.createOrder = async (req, res) => {
         userId: req.user.id,
         amount,
         currency: 'INR',
-        razorpayOrderId: gatewayOrder.id,
+        razorpayOrderId: txnid,
         status: 'pending'
       });
       transaction.rechargeRequestId = recharge._id;
     }
 
-    transaction.razorpayOrderId = gatewayOrder.id;
+    transaction.razorpayOrderId = txnid;
     await transaction.save();
 
+    const backendUrl = process.env.BACKEND_URL || 'https://amulbackend.onrender.com';
+    const frontendUrl = process.env.FRONTEND_URL || 'https://amulfrontend-gilt.vercel.app';
+    const surl = `${backendUrl}/api/payment/callback`;
+    const furl = `${backendUrl}/api/payment/callback`;
+
     return res.status(201).json({
-      keyId: process.env.RAZORPAY_KEY_ID,
-      razorpayOrderId: gatewayOrder.id,
-      amount: gatewayOrder.amount,
-      currency: gatewayOrder.currency,
-      transactionId: transaction._id,
-      productName
+      key,
+      txnid,
+      amount: amountStr,
+      productinfo,
+      firstname,
+      email,
+      phone,
+      surl,
+      furl,
+      hash,
+      payuUrl
     });
   } catch (error) {
     if (transaction) {
@@ -269,49 +296,81 @@ exports.createOrder = async (req, res) => {
         await RechargeRequest.findByIdAndUpdate(transaction.rechargeRequestId, { $set: { status: 'failed' } });
       }
       if (transaction.orderId) {
-        const order = await Order.findByIdAndUpdate(transaction.orderId, { $set: { status: 'Failed', paymentStatus: 'Failed' } }, { new: true });
-        if (order) await releaseReservedStock(order);
-      } else if (reservedProduct) {
-        await Product.findByIdAndUpdate(reservedProduct._id, { $inc: { stock: Number(req.body.quantity ?? 1) } });
+        await Order.findByIdAndUpdate(transaction.orderId, { $set: { status: 'Failed', paymentStatus: 'Failed' } });
       }
-    } else if (reservedProduct) {
-      await Product.findByIdAndUpdate(reservedProduct._id, { $inc: { stock: Number(req.body.quantity ?? 1) } });
     }
     return sendError(res, error);
   }
 };
 
-exports.verify = async (req, res) => {
+exports.payuCallback = async (req, res) => {
+  const frontendUrl = process.env.FRONTEND_URL || 'https://amulfrontend-gilt.vercel.app';
   try {
-    const { razorpay_order_id, razorpay_payment_id, razorpay_signature } = req.body;
-    if (!razorpay_order_id || !razorpay_payment_id || !razorpay_signature) {
-      return res.status(400).json({ error: 'Missing payment verification fields' });
-    }
-    const client = getRazorpay();
-    const expected = crypto.createHmac('sha256', process.env.RAZORPAY_KEY_SECRET || '')
-      .update(`${razorpay_order_id}|${razorpay_payment_id}`)
-      .digest('hex');
-    if (!isValidSignature(expected, razorpay_signature)) {
-      return res.status(400).json({ error: 'Invalid payment signature' });
+    const body = req.body || {};
+    const txnid = body.txnid;
+    const status = body.status;
+    const receivedHash = body.hash;
+    const key = body.key;
+    const amount = body.amount;
+    const productinfo = body.productinfo;
+    const firstname = body.firstname;
+    const email = body.email;
+    const udf1 = body.udf1 || '';
+    const udf2 = body.udf2 || '';
+    const udf3 = body.udf3 || '';
+    const udf4 = body.udf4 || '';
+    const udf5 = body.udf5 || '';
+
+    if (!txnid) {
+      return res.redirect(`${frontendUrl}/payment-result?status=failed&error=missing_txnid`);
     }
 
+    const transaction = await PaymentTransaction.findOne({ razorpayOrderId: txnid });
+    if (!transaction) {
+      return res.redirect(`${frontendUrl}/payment-result?orderId=${encodeURIComponent(txnid)}&status=failed&error=not_found`);
+    }
+
+    const { salt } = getPayuConfig();
+    const isValid = verifyPayuHash(key, txnid, amount, productinfo, firstname, email, status, salt, receivedHash, udf1, udf2, udf3, udf4, udf5);
+
+    if (!isValid) {
+      console.error('PayU hash verification failed for txnid:', txnid);
+      await setTransactionStatus(transaction, 'failed', 'Invalid payment signature');
+      return res.redirect(`${frontendUrl}/payment-result?orderId=${encodeURIComponent(txnid)}&status=failed&error=invalid_signature`);
+    }
+
+    if (status === 'success') {
+      await finalizePayment(transaction, body);
+    } else if (status === 'failure') {
+      await setTransactionStatus(transaction, 'failed', body.error_Message || 'Payment failed');
+    } else {
+      // pending or other
+      await setTransactionStatus(transaction, 'pending', body.error_Message || 'Payment pending');
+    }
+
+    return res.redirect(`${frontendUrl}/payment-result?orderId=${encodeURIComponent(txnid)}`);
+  } catch (error) {
+    console.error('PayU callback error:', error.message);
+    return res.redirect(`${frontendUrl}/payment-result?status=failed&error=callback_error`);
+  }
+};
+
+exports.verify = async (req, res) => {
+  // PayU verification happens via callback. This endpoint returns current status.
+  try {
+    const { razorpay_order_id, razorpay_payment_id, razorpay_signature } = req.body;
+    // If called with PayU fields, just return status
+    const txnid = req.body.txnid || razorpay_order_id;
+    if (!txnid) return res.status(400).json({ error: 'Missing transaction ID' });
+
     const transaction = await PaymentTransaction.findOne({
-      razorpayOrderId: razorpay_order_id,
+      razorpayOrderId: txnid,
       userId: req.user.id
     });
     if (!transaction) return res.status(404).json({ error: 'Payment order not found' });
     if (transaction.status === 'paid') return res.json({ success: true, status: 'paid' });
 
-    const payment = await client.payments.fetch(razorpay_payment_id);
-    if (payment.status === 'failed') {
-      await setTransactionStatus(transaction, 'failed', payment.error_description || 'Payment failed');
-      return res.status(402).json({ error: 'Payment failed', status: 'failed' });
-    }
-    if (payment.status !== 'captured') {
-      return res.status(202).json({ success: true, status: 'pending' });
-    }
-    const updated = await finalizePayment(transaction, payment);
-    return res.json({ success: true, status: updated.status });
+    return res.json({ success: true, status: transaction.status });
   } catch (error) {
     return sendError(res, error);
   }
@@ -325,18 +384,22 @@ exports.status = async (req, res) => {
     });
     if (!transaction) return res.status(404).json({ error: 'Transaction not found' });
 
+    // If pending, try to verify with PayU
     if (transaction.status === 'pending') {
-      const client = getRazorpay();
-      const payments = await client.orders.fetchPayments(transaction.razorpayOrderId);
-      const payment = payments.items.find(item => item.status === 'captured');
-      if (payment) transaction = await finalizePayment(transaction, payment);
-      else if (payments.items.length) {
-        const latestPayment = payments.items.reduce((latest, item) => item.created_at > latest.created_at ? item : latest);
-        if (latestPayment.status === 'failed') {
-          transaction = await setTransactionStatus(transaction, 'failed', latestPayment.error_description || 'Payment failed');
+      const details = await verifyPayuPayment(transaction.razorpayOrderId);
+      if (details) {
+        if (details.status === 'success') {
+          transaction = await finalizePayment(transaction, {
+            mihpayid: details.mihpayid,
+            mode: details.mode,
+            status: details.status
+          });
+        } else if (details.status === 'failure') {
+          transaction = await setTransactionStatus(transaction, 'failed', details.error_Message || 'Payment failed');
         }
       }
     }
+
     const user = transaction.type === 'recharge'
       ? await User.findById(transaction.userId).select('walletBalance').lean()
       : null;
@@ -370,16 +433,6 @@ exports.cancel = async (req, res) => {
     if (!transaction) return res.status(404).json({ error: 'Transaction not found' });
     if (transaction.status === 'paid') return res.json({ status: 'paid' });
 
-    const client = getRazorpay();
-    const payments = await client.orders.fetchPayments(transaction.razorpayOrderId);
-    const captured = payments.items.find(payment => payment.status === 'captured');
-    if (captured) {
-      const updated = await finalizePayment(transaction, captured);
-      return res.json({ status: updated.status });
-    }
-    if (payments.items.some(payment => payment.status === 'authorized')) {
-      return res.status(409).json({ status: 'pending', error: 'Payment is still processing' });
-    }
     const updated = await setTransactionStatus(transaction, 'cancelled', 'Checkout closed by customer');
     return res.json({ status: updated.status });
   } catch (error) {
@@ -400,39 +453,7 @@ exports.history = async (req, res, next) => {
 };
 
 exports.webhook = async (req, res) => {
-  const secret = process.env.RAZORPAY_WEBHOOK_SECRET;
-  if (!secret) return res.status(503).json({ error: 'Webhook secret is not configured' });
-
-  const rawBody = Buffer.isBuffer(req.body) ? req.body : Buffer.from('');
-  const expected = crypto.createHmac('sha256', secret).update(rawBody).digest('hex');
-  if (!isValidSignature(expected, req.headers['x-razorpay-signature'])) {
-    return res.status(400).json({ error: 'Invalid webhook signature' });
-  }
-
-  let payload;
-  try {
-    payload = JSON.parse(rawBody.toString('utf8'));
-  } catch {
-    return res.status(400).json({ error: 'Invalid webhook body' });
-  }
-
-  try {
-    const payment = payload.payload?.payment?.entity;
-    const gatewayOrderId = payment?.order_id || payload.payload?.order?.entity?.id;
-    if (!gatewayOrderId) return res.json({ received: true, ignored: true });
-
-    const transaction = await PaymentTransaction.findOne({ razorpayOrderId: gatewayOrderId });
-    if (!transaction) return res.json({ received: true, ignored: true });
-
-    if (payload.event === 'payment.captured' || payload.event === 'order.paid') {
-      const captured = await findCapturedPayment(getRazorpay(), gatewayOrderId, payment);
-      if (captured) await finalizePayment(transaction, captured);
-    } else if (payload.event === 'payment.failed') {
-      await setTransactionStatus(transaction, 'failed', payment?.error_description || 'Payment failed');
-    }
-    return res.json({ received: true });
-  } catch (error) {
-    console.error('Razorpay webhook processing failed:', error.message);
-    return res.status(500).json({ error: 'Webhook processing failed' });
-  }
+  // PayU doesn't use traditional webhooks like Razorpay.
+  // This endpoint is kept for compatibility. PayU uses surl/furl callbacks.
+  return res.json({ received: true });
 };

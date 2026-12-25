@@ -4,6 +4,7 @@ const auth = require('../middleware/authMiddleware');
 const r = express.Router();
 r.post('/create-order', auth, c.createOrder);
 r.post('/verify', auth, c.verify);
+r.post('/callback', c.payuCallback);
 r.get('/status/:orderId', auth, c.status);
 r.post('/cancel/:orderId', auth, c.cancel);
 r.get('/history', auth, c.history);

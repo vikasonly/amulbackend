@@ -5,5 +5,6 @@ const auth = require('../middleware/authMiddleware');
 const r = express.Router();
 r.post('/create-order', auth, c.createOrder);
 r.post('/verify', auth, c.verify);
+r.post('/callback', c.payuCallback);
 r.get('/mine', auth, recharge.mine);
 module.exports = r;
