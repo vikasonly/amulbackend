@@ -379,11 +379,22 @@ exports.payuCallback = async (req, res) => {
 
     if (status === 'success') {
       await finalizePayment(transaction, body);
-    } else if (status === 'failure') {
-      await setTransactionStatus(transaction, 'failed', body.error_Message || 'Payment failed');
     } else {
-      // pending or other
-      await setTransactionStatus(transaction, 'pending', body.error_Message || 'Payment pending');
+      // UPI/QR payments can initially report a non-success status
+      // (e.g. 'failure' or 'pending') even when the money is debited.
+      // Double-check with PayU's server-side verification before marking failed.
+      const details = await verifyPayuPayment(txnid);
+      if (details && details.status === 'success') {
+        await finalizePayment(transaction, {
+          mihpayid: details.mihpayid,
+          mode: details.mode,
+          status: details.status
+        });
+      } else if (status === 'failure') {
+        await setTransactionStatus(transaction, 'failed', body.error_Message || 'Payment failed');
+      } else {
+        await setTransactionStatus(transaction, 'pending', body.error_Message || 'Payment pending');
+      }
     }
 
     return res.redirect(`${frontendUrl}/payment-result?orderId=${encodeURIComponent(txnid)}`);
@@ -422,8 +433,8 @@ exports.status = async (req, res) => {
     });
     if (!transaction) return res.status(404).json({ error: 'Transaction not found' });
 
-    // If pending, try to verify with PayU
-    if (transaction.status === 'pending') {
+    // If pending or failed, try to verify with PayU
+    if (transaction.status === 'pending' || transaction.status === 'failed') {
       const details = await verifyPayuPayment(transaction.razorpayOrderId);
       if (details) {
         if (details.status === 'success') {

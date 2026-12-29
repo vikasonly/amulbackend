@@ -42,7 +42,7 @@ exports.register = async (req,res,next) => {
     const refreshHash = crypto.createHash('sha256').update(refresh).digest('hex');
     await Session.create({userId:user._id, refreshTokenHash:refreshHash, expiresAt:new Date(Date.now()+7*24*60*60*1000)});
     cookieUtils.setAuthCookies(res,access,refresh);
-    res.status(201).json({user:{id:user._id,fullName:user.fullName,mobileNumber:user.mobileNumber,referralCode:user.referralCode}});
+    res.status(201).json({accessToken: access, refreshToken: refresh, user:{id:user._id,fullName:user.fullName,mobileNumber:user.mobileNumber,referralCode:user.referralCode}});
   } catch(e){next(e);}
 };
 
@@ -63,7 +63,7 @@ exports.login = async (req,res,next) => {
     const refreshHash = crypto.createHash('sha256').update(refresh).digest('hex');
     await Session.create({userId:user._id, refreshTokenHash:refreshHash, expiresAt:new Date(Date.now()+7*24*60*60*1000)});
     cookieUtils.setAuthCookies(res,access,refresh);
-    res.json({user:{id:user._id,fullName:user.fullName,mobileNumber:user.mobileNumber}});
+    res.json({accessToken: access, refreshToken: refresh, user:{id:user._id,fullName:user.fullName,mobileNumber:user.mobileNumber}});
   } catch(e){next(e);}
 };
 
