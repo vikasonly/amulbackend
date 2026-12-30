@@ -78,7 +78,7 @@ function verifyPayuHash(key, txnid, amount, productinfo, firstname, email, statu
 }
 
 function getRechargeLimits() {
-  const min = Number(process.env.RECHARGE_MIN_AMOUNT || 150);
+  const min = Number(process.env.RECHARGE_MIN_AMOUNT || 10);
   const max = Number(process.env.RECHARGE_MAX_AMOUNT || 50000);
   if (!Number.isInteger(min) || !Number.isInteger(max) || min < 1 || max < min) {
     const error = new Error('Recharge limits are incorrectly configured');
