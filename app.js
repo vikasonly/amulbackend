@@ -51,7 +51,9 @@ app.use('/api/bank', require('./routes/bankRoutes'));
 app.use('/api/withdraw', require('./routes/withdrawRoutes'));
 app.use('/api/spin', require('./routes/spinRoutes'));
 app.use('/api/recharge', require('./routes/rechargeRoutes'));
+app.use('/api/profile', require('./routes/profileRoutes'));
 
 app.use((err, req, res, next) => { console.error(err); res.status(500).json({ error: 'Server error' }); });
 
 module.exports = app;
+
