@@ -506,3 +506,105 @@ exports.webhook = async (req, res) => {
   // This endpoint is kept for compatibility. PayU uses surl/furl callbacks.
   return res.json({ received: true });
 };
+exports.walletPurchase = async (req, res) => {
+  const session = await mongoose.startSession();
+  try {
+    let result;
+    await session.withTransaction(async () => {
+      const quantity = Number(req.body.quantity ?? 1);
+      if (!Number.isInteger(quantity) || quantity < 1 || quantity > 10) {
+        const e = new Error('Quantity must be between 1 and 10');
+        e.statusCode = 400;
+        throw e;
+      }
+      const product = await findProduct(req.body.productId);
+      if (!product || !product.isActive) {
+        const e = new Error('Product not found');
+        e.statusCode = 404;
+        throw e;
+      }
+      const amount = product.price * quantity;
+      if (!Number.isSafeInteger(amount) || amount < 1) {
+        const e = new Error('Product price is invalid');
+        e.statusCode = 400;
+        throw e;
+      }
+      const user = await User.findById(req.user.id).session(session);
+      if (!user) {
+        const e = new Error('User not found');
+        e.statusCode = 401;
+        throw e;
+      }
+      if (user.walletBalance < amount) {
+        const e = new Error('Insufficient wallet balance');
+        e.statusCode = 400;
+        throw e;
+      }
+      await User.findByIdAndUpdate(req.user.id, { $inc: { walletBalance: -amount } }, { session });
+      const receipt = uuidv4();
+      const txnid = receipt.replace(/-/g, '').substring(0, 30);
+      const [order] = await Order.create([{
+        orderId: receipt,
+        userId: req.user.id,
+        productId: product._id,
+        productName: product.name,
+        productPrice: product.price,
+        quantity,
+        totalAmount: amount,
+        status: 'Confirmed',
+        paymentStatus: 'Paid',
+        paymentRef: txnid,
+        stockReserved: false
+      }], { session });
+      const [transaction] = await PaymentTransaction.create([{
+        receipt,
+        userId: req.user.id,
+        type: 'product',
+        productId: product._id,
+        productName: product.name,
+        quantity,
+        amount,
+        amountPaise: amount * 100,
+        currency: 'INR',
+        razorpayOrderId: txnid,
+        status: 'paid',
+        paymentMethod: 'wallet',
+        orderId: order._id,
+        paidAt: new Date()
+      }], { session });
+      const percentages = [10, 3, 1];
+      let referredUser = await User.findById(req.user.id).session(session);
+      for (let level = 1; level <= percentages.length && referredUser && referredUser.referredBy; level += 1) {
+        const referrerId = referredUser.referredBy;
+        const commissionAmount = amount * percentages[level - 1] / 100;
+        const existing = await Commission.findOne({ orderId: order._id, level }).session(session);
+        if (!existing) {
+          await Commission.create([{
+            userId: referrerId,
+            fromUser: req.user.id,
+            orderId: order._id,
+            level,
+            percent: percentages[level - 1],
+            amount: commissionAmount
+          }], { session });
+          await User.findByIdAndUpdate(referrerId, { $inc: { walletBalance: commissionAmount } }, { session });
+        }
+        referredUser = await User.findById(referrerId).session(session);
+      }
+      const updatedUser = await User.findById(req.user.id).select('walletBalance').lean().session(session);
+      result = {
+        success: true,
+        orderId: txnid,
+        transactionId: transaction._id,
+        productName: product.name,
+        amount,
+        walletBalance: updatedUser.walletBalance
+      };
+    });
+    return res.status(201).json(result);
+  } catch (error) {
+    return sendError(res, error);
+  } finally {
+    await session.endSession();
+  }
+};

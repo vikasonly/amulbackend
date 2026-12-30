@@ -3,6 +3,7 @@ const c = require('../controllers/paymentController');
 const auth = require('../middleware/authMiddleware');
 const r = express.Router();
 r.post('/create-order', auth, c.createOrder);
+r.post('/wallet-purchase', auth, c.walletPurchase);
 r.post('/verify', auth, c.verify);
 r.post('/callback', c.payuCallback);
 r.get('/status/:orderId', auth, c.status);
